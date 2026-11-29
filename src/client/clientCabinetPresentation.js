@@ -132,7 +132,12 @@ export function formatClientBookingTime(booking) {
 }
 export function formatClientBookingMoney(booking) {
   // US: only the immutable cents snapshot returned by US-PAY-C11.
-  if (isUsBooking(booking)) return formatUsPayC11Amount(booking);
+  if (isUsBooking(booking)) {
+    // Ensure the booking declares USD as its currency; otherwise fail closed.
+    const cur = String(booking?.currency_code || "").toUpperCase();
+    if (cur !== "USD") return "Price unavailable";
+    return formatUsPayC11Amount(booking);
+  }
   const value = booking?.price_snapshot;
   // Keep the existing KGS/KZ legacy display untouched.
   const amount = Number(value || 0);
