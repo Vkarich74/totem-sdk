@@ -564,6 +564,78 @@ export async function finishPasswordReset(payload){
 
 // Admin market catalog is server authoritative. A DB-active market is not
 // necessarily enabled for owner opening (e.g. KZ policy, US feature HOLD).
+
+const US_M_REASONS = new Set(["READBACK_ONLY","STATE_NOT_ELIGIBLE","NOT_ADMITTED","WAIT_OPERATOR","READY"]);
+const US_M_PURPOSES = ["approve","provision","reject"];
+function usOpeningId(value){
+  const id = String(value ?? "");
+  if(!/^[1-9][0-9]{0,15}$/.test(id) || !Number.isSafeInteger(Number(id))) throw Error("US_OPENING_ID_INVALID");
+  return id;
+}
+function usOpeningRow(row){
+  const id = usOpeningId(row?.id);
+  const market = row?.market_code ?? row?.precheck_result_json?.normalized?.market_code ?? row?.precheck_result_json?.market_code;
+  if(market !== "US" || !["salon","master"].includes(row.owner_type)) throw Error("US_OPENING_SCOPE_INVALID");
+  return id;
+}
+async function readUsOpening(path, signal){
+  const r = await safeInternalJson("/admin/open-owner/" + path, {method:"GET", signal, credentials:"omit", redirect:"error"});
+  if(!r.ok || r.json?.ok !== true) throw Error("US_OPENING_READ_UNAVAILABLE");
+  return r.json;
+}
+export async function listAdminUsOpeningQueue({cursor,signal} = {}){
+  const q = new URLSearchParams({market:"US",limit:"25"});
+  if(cursor) q.set("cursor",cursor);
+  const j = await readUsOpening("requests?" + q, signal);
+  const p = j.pagination;
+  if(p?.contract !== "g5_owner_queue_v1" || p.scope?.market !== "US" ||
+     p.scope?.owner_type !== null || p.scope?.status !== null || typeof p.has_more !== "boolean" ||
+     (p.has_more ? typeof p.next_cursor !== "string" || !p.next_cursor : p.next_cursor !== null) ||
+     !Array.isArray(j.requests) || j.requests.length > 25 ||
+     new Set(j.requests.map(usOpeningRow)).size !== j.requests.length) throw Error("US_OPENING_SCOPE_INVALID");
+  return {requests:j.requests,nextCursor:p.next_cursor};
+}
+export async function getAdminUsOpeningReadback(value, signal){
+  const id = usOpeningId(value);
+  const root = "requests/" + id;
+  const [detail,audit] = await Promise.all([
+    readUsOpening(root + "?market=US", signal),
+    readUsOpening(root + "/audit?market=US", signal),
+  ]);
+  if(usOpeningRow(detail.request) !== id || usOpeningId(audit.request_id) !== id ||
+     !Array.isArray(audit.audit_events)) throw Error("US_OPENING_SCOPE_INVALID");
+  let geo = null;
+  if(detail.request.owner_type === "salon" && ["provisioned","activated"].includes(detail.request.status)){
+    const r = await readUsOpening(root + "/us-primary-location?market=US", signal);
+    if(usOpeningId(r.request_id) !== id || typeof r.location_ready !== "boolean") throw Error("US_OPENING_SCOPE_INVALID");
+    geo = r.location_ready;
+  }
+  return {request:detail.request, audit:audit.audit_events, geo, release:detail.us_manual_release ?? null};
+}
+export async function getAdminUsManualCommandStatus(value, signal){
+  const id = usOpeningId(value);
+  const j = await readUsOpening("requests/" + id + "/manual-command?market=US", signal);
+  if(j.contract !== "owner_manual_m_v1" || j.request_id !== id || !US_M_PURPOSES.every(p=>{
+    const x=j.commands?.[p];
+    return US_M_REASONS.has(x?.reason) && x.ready === (x.reason === "READY");
+  })) throw Error("US_OPENING_COMMAND_SCOPE_INVALID");
+  return j.commands;
+}
+export async function executeAdminUsManualCommand(value, purpose, reason){
+  const id = usOpeningId(value);
+  if(!US_M_PURPOSES.includes(purpose)) throw Error("US_OPENING_PURPOSE_INVALID");
+  const body = purpose === "reject" ? {reason:String(reason ?? "").trim()} : {};
+  if(purpose === "reject" && (body.reason.length < 3 || body.reason.length > 500 ||
+      /[\x00-\x1f\x7f]/.test(body.reason))) throw Error("US_OPENING_REASON_INVALID");
+  // No signing material or operator credential enters the browser. A response
+  // is only acknowledgement; the caller independently reads detail and audit.
+  const r = await safeInternalRequest("/admin/open-owner/requests/" + id + "/manual-command/" + purpose + "?market=US",
+    {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body),
+      credentials:"omit",redirect:"error"});
+  return r.status === 202 && r.json?.ok === true && r.json.request_id === id &&
+    r.json.purpose === purpose && r.json.state === "READBACK_REQUIRED";
+}
+
 export async function getAdminMarketCatalog(){
   const response = await safeInternalJson("/admin/markets", { method: "GET" });
   const json = response.json;

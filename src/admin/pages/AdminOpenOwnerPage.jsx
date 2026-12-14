@@ -2,6 +2,10 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import AdminNavigation from "../AdminNavigation"
 import {
   approveAdminOpenOwnerRequest,
+  listAdminUsOpeningQueue,
+  getAdminUsOpeningReadback,
+  getAdminUsManualCommandStatus,
+  executeAdminUsManualCommand,
   createAdminOpenOwnerRequest,
   getAdminOpenOwnerAudit,
   getAdminOpenOwnerStats,
@@ -246,7 +250,186 @@ async function activateAdminOpenOwnerRequest(requestId){
   return data || { ok: true }
 }
 
+
+const mCommands = [
+  ["approve","Одобрить заявку","approved","owner_opening.approved"],
+  ["provision","Подготовить кабинет","provisioned","owner_opening.provisioned"],
+  ["reject","Отклонить заявку","rejected","owner_opening.rejected"],
+]
+const mReasons = {
+  READBACK_ONLY:"Попытка уже зарегистрирована. Доступна только сверка.",
+  STATE_NOT_ELIGIBLE:"Текущий статус не допускает команду.",
+  NOT_ADMITTED:"Нет допуска для этой заявки, команды и текущей сессии.",
+  WAIT_OPERATOR:"Ожидается свежее подтверждение от ручного оператора M.",
+  READY:"Core разрешает одно выполнение.",
+}
+function attemptedM(id,purpose,mark=false){
+  try{
+    const key="totem:m-attempt:"+id+":"+purpose
+    const saved=window.sessionStorage.getItem(key)==="1"
+    if(!saved && mark) window.sessionStorage.setItem(key,"1")
+    return saved
+  }catch{ return true }
+}
+function UsManualOpening({id}){
+  const [data,setData]=useState(null)
+  const [commands,setCommands]=useState(null)
+  const [notice,setNotice]=useState("")
+  const [reason,setReason]=useState("")
+  const [busy,setBusy]=useState(false)
+  const [reading,setReading]=useState(false)
+  const gate=useRef(false)
+  const readEpoch=useRef(0)
+  const statusRequest=useRef(null)
+  async function refresh(signal){
+    const epoch=++readEpoch.current
+    setReading(true)
+    setData(null)
+    try{
+      const proof=await getAdminUsOpeningReadback(id,signal)
+      if(epoch!==readEpoch.current || signal?.aborted) return null
+      setData(proof)
+      return proof
+    }catch{
+      return null
+    }finally{
+      if(epoch===readEpoch.current && !signal?.aborted) setReading(false)
+    }
+  }
+  async function refreshCommands(){
+    statusRequest.current?.abort()
+    const ctl=new AbortController()
+    statusRequest.current=ctl
+    setCommands(null)
+    try{
+      const result=await getAdminUsManualCommandStatus(id,ctl.signal)
+      if(!ctl.signal.aborted) setCommands(result)
+    }catch{}
+  }
+  useEffect(()=>{
+    const ctl=new AbortController()
+    void refresh(ctl.signal)
+    void refreshCommands()
+    return ()=>{
+      ctl.abort()
+      statusRequest.current?.abort()
+      readEpoch.current++
+    }
+    // Each selected US request mounts a separate keyed view.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  },[id])
+  const waiting=Boolean(commands && mCommands.some(([p])=>commands[p].reason==="WAIT_OPERATOR"))
+  useEffect(()=>{
+    if(!waiting || busy) return undefined
+    const timer=setTimeout(()=>void refreshCommands(),1500)
+    return ()=>clearTimeout(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  },[commands,waiting,busy])
+  const rejection=reason.trim()
+  const validReason=rejection.length>=3&&rejection.length<=500&&!/[\x00-\x1f\x7f]/.test(rejection)
+  function confirmed(proof, entry){
+    return proof?.request?.status===entry[2] && proof.audit.some(row=>row.event_type===entry[3])
+  }
+  async function reconcile(){
+    const proof=await refresh()
+    await refreshCommands()
+    if(!proof){setNotice("Сверка недоступна. Повтор операции запрещён.");return}
+    const done=mCommands.find(entry=>confirmed(proof,entry))
+    setNotice(done ? "Core подтвердил: "+getStatusLabel(done[2])+"; событие аудита найдено." :
+      "Новый результат не подтверждён. Сверка ничего не отправляла.")
+  }
+  async function run(entry){
+    const [purpose]=entry
+    if(gate.current || reading || !data || commands?.[purpose]?.ready!==true ||
+       (purpose==="reject"&&!validReason) || attemptedM(id,purpose,true)) return
+    gate.current=true
+    setBusy(true)
+    setNotice("")
+    statusRequest.current?.abort()
+    setCommands(null)
+    try{
+      try{await executeAdminUsManualCommand(id,purpose,rejection)}catch{}
+      const proof=await refresh()
+      setNotice(confirmed(proof,entry) ? "Core подтвердил: "+getStatusLabel(entry[2])+"; событие аудита найдено." :
+        "Результат не подтверждён. Только сверка, без повторной отправки.")
+      await refreshCommands()
+    }finally{
+      gate.current=false
+      setBusy(false)
+    }
+  }
+  const request=data?.request
+  const release=data?.release?.contract==="us_g3_manual_activation_welcome_v1" ? data.release : null
+  return <section style={styles.panel}>
+    <h2 style={styles.panelTitle}>TOTEM USA · заявка #{id} · режим M</h2>
+    {request ? <div style={styles.detailGrid}>
+      <div><strong>Статус:</strong> {getStatusLabel(request.status)}</div>
+      <div><strong>Владелец:</strong> {request.name || "—"} / {request.slug_final || "—"}</div>
+      <div><strong>Контакт Odoo:</strong> {request.source_partner_id ?? "—"}</div>
+      <div><strong>CRM / ревизия:</strong> {request.precheck_result_json?.odoo_source_proof?.odoo_lead_id ?? "—"} / {request.precheck_result_json?.odoo_source_proof?.source_revision ?? "—"}</div>
+      <div><strong>ID кабинета:</strong> {request.created_owner_id ?? "Не создан"}</div>
+      <div><strong>География:</strong> {data.geo===true ? "Локация подтверждена Core" : data.geo===false ? "Локация не подтверждена" : "Не проверена"}</div>
+      <div><strong>Оплата:</strong> {release?.paid_authority_contract?.paid_evidence_verified===true ? "Core подтвердил доказательство оплаты" : "Оплата не подтверждена"}</div>
+    </div> : <p>{reading ? "Чтение заявки и аудита…" : "Заявка и аудит не подтверждены. Команды заблокированы."}</p>}
+    {mCommands.map(entry=>{
+      const [purpose,label]=entry
+      const state=commands?.[purpose]
+      const locked=attemptedM(id,purpose)
+      return <div key={purpose} style={styles.buttonRow}>
+        <button type="button" style={styles.secondaryButton}
+          disabled={!data||busy||reading||locked||state?.ready!==true||(purpose==="reject"&&!validReason)}
+          onClick={()=>void run(entry)}>{label}</button>
+        <span>{mReasons[locked?"READBACK_ONLY":state?.reason]||"Доступность не подтверждена."}</span>
+        {purpose==="reject" && state?.ready && !locked ? <input aria-label="Причина отклонения"
+          value={reason} maxLength={500} onChange={event=>setReason(event.target.value)} /> : null}
+      </div>
+    })}
+    <div style={styles.buttonRow}>
+      <button type="button" style={styles.secondaryButton} disabled={busy||reading} onClick={()=>void reconcile()}>Сверить заявку и аудит</button>
+      <button type="button" style={styles.secondaryButton} disabled={busy||reading||!request||request.owner_type!=="salon"||!["provisioned","activated"].includes(request.status)} onClick={()=>void reconcile()}>Проверить географию</button>
+      <button type="button" style={styles.secondaryButton} disabled={busy||reading||!request} onClick={()=>void reconcile()}>Проверить состояние оплаты</button>
+    </div>
+    <p style={styles.inlineWarning}>Оплата, активация и рассылки не запускаются из режима M.</p>
+    {notice?<p role="status">{notice}</p>:null}
+    {data?.audit?.length ? <ul>{data.audit.map((event,index)=><li key={event.id??index}>{formatDateTime(event.created_at,"US")} · {event.event_type}</li>)}</ul> : null}
+  </section>
+}
+
+function UsManualOpeningQueue(){
+  const [rows,setRows]=useState([])
+  const [page,setPage]=useState([null])
+  const [next,setNext]=useState(null)
+  const [selected,setSelected]=useState("")
+  const [state,setState]=useState("loading")
+  useEffect(()=>{
+    const ctl=new AbortController()
+    setState("loading")
+    setNext(null)
+    setRows([])
+    listAdminUsOpeningQueue({cursor:page.at(-1),signal:ctl.signal}).then(result=>{
+      if(ctl.signal.aborted) return
+      setRows(result.requests)
+      setNext(result.nextCursor)
+      setState("loaded")
+    }).catch(()=>{if(!ctl.signal.aborted) setState("error")})
+    return ()=>ctl.abort()
+  },[page])
+  return <>
+    {state==="loading"?<p>Чтение очереди US…</p>:null}
+    {state==="error"?<p role="alert">Core не подтвердил очередь US. <button type="button" onClick={()=>setPage([...page])}>Обновить</button></p>:null}
+    {state==="loaded"&&!rows.length?<p>Нет заявок US на этой странице.</p>:null}
+    <div style={styles.requestsList}>{rows.map(row=><button type="button" key={row.id} style={styles.requestCard}
+      onClick={()=>setSelected(String(row.id))}>#{row.id} · {row.name||"—"} · {getStatusLabel(row.status)}</button>)}</div>
+    <div style={styles.buttonRow}>
+      <button type="button" disabled={page.length<2||state==="loading"} onClick={()=>{setSelected("");setPage(page.slice(0,-1))}}>Назад</button>
+      <button type="button" disabled={!next||state!=="loaded"} onClick={()=>{setSelected("");setPage([...page,next])}}>Далее</button>
+    </div>
+    {selected?<UsManualOpening key={selected} id={selected}/>:null}
+  </>
+}
+
 export default function AdminOpenOwnerPage(){
+  const [showUsManual,setShowUsManual]=useState(false)
   const [form, setForm] = useState(buildDefaultForm)
   const [stats, setStats] = useState(null)
   const [requests, setRequests] = useState([])
@@ -523,7 +706,7 @@ export default function AdminOpenOwnerPage(){
       return
     }
 
-    if(!selectedMutationsAllowed || requestMarket === "KZ"){
+    if(!selectedMutationsAllowed || requestMarket === "KZ" || requestMarket === "US"){
       setError("OWNER_MARKET_NOT_READY")
       return
     }
@@ -970,6 +1153,9 @@ export default function AdminOpenOwnerPage(){
 
         <section style={styles.panel}>
           <h2 style={styles.panelTitle}>Заявки</h2>
+          <button type="button" style={styles.secondaryButton} aria-expanded={showUsManual}
+            onClick={()=>setShowUsManual(value=>!value)}>{showUsManual?"Общий список заявок":"Очередь TOTEM USA · режим M"}</button>
+          {showUsManual ? <UsManualOpeningQueue/> : <>
           <p style={styles.helperText}>Показаны последние 100 заявок без скрытой фильтрации. Непривязанные заявки отмечены отдельно; KG им не присваивается автоматически.</p>
 
           {sortedRequests.length === 0 ? (
@@ -995,10 +1181,11 @@ export default function AdminOpenOwnerPage(){
               ))}
             </div>
           )}
+          </>}
         </section>
       </div>
 
-      {selectedRequest ? (
+      {!showUsManual && selectedRequest ? (
         <section style={styles.panel}>
           <h2 style={styles.panelTitle}>Выбранная заявка #{selectedRequest.id}</h2>
           <div style={styles.marketBadge}>
@@ -1038,7 +1225,7 @@ export default function AdminOpenOwnerPage(){
             <button
               type="button"
               onClick={() => runRequestAction("Одобрение", approveAdminOpenOwnerRequest)}
-              disabled={actionLoading || !canApprove(selectedRequest) || !selectedMutationsAllowed}
+              disabled={actionLoading || requestMarket === "US" || !canApprove(selectedRequest) || !selectedMutationsAllowed}
               style={styles.primaryButton}
             >
               Одобрить
@@ -1047,7 +1234,7 @@ export default function AdminOpenOwnerPage(){
             <button
               type="button"
               onClick={() => runRequestAction("Создание доступа", provisionAdminOpenOwnerRequest)}
-              disabled={actionLoading || !canProvision(selectedRequest) || !selectedMutationsAllowed}
+              disabled={actionLoading || requestMarket === "US" || !canProvision(selectedRequest) || !selectedMutationsAllowed}
               style={styles.primaryButton}
             >
               Создать доступ
