@@ -1,6 +1,7 @@
 import { UiValue, uiMessage } from "../i18n/uiMessages.js";
 import { NavLink } from "react-router-dom"
 import { buildSalonPath } from "./SalonContext"
+import {exec39UiEnabled} from "./Exec39Cabinet.jsx";
 
 function buildMenuStyle(isActive){
   return {
@@ -62,6 +63,7 @@ export default function SalonSidebar({ slug }) {
 
       <SectionTitle note={uiMessage("salon.s0021")}><UiValue value={uiMessage("salon.s0022")} /></SectionTitle>
       <nav>
+        {exec39UiEnabled && <NavLink style={menuStyle} to={buildSalonPath(slug, "staff-assignments")}>Assignments</NavLink>}
         <NavLink style={menuStyle} to={buildSalonPath(slug, "dashboard")}><UiValue value={uiMessage("salon.s0013")} /></NavLink>
         <NavLink style={menuStyle} to={buildSalonPath(slug, "masters")}><UiValue value={uiMessage("salon.s0015")} /></NavLink>
         <NavLink style={menuStyle} to={buildSalonPath(slug, "bookings")}><UiValue value={uiMessage("salon.s0014")} /></NavLink>

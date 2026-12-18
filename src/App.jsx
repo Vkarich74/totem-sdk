@@ -15,6 +15,7 @@ import ClientCabinetPage from "./client/ClientCabinetPage";
 import UsPayC11PaymentReturnPage from "./client/UsPayC11PaymentReturnPage.jsx";
 
 import SalonLayout from "./salon/SalonLayout";
+import {Exec39StaffCabinet,Exec39OwnerAssignments,exec39UiEnabled} from "./salon/Exec39Cabinet.jsx";
 
 /* SALON PAGES */
 import DashboardPage from "./salon/pages/DashboardPage";
@@ -701,7 +702,10 @@ function CabinetRouter() {
         <Route path="settings" element={<SettingsPage />} />
       </Route>
 
+      {exec39UiEnabled && <Route path="salon/:slug/staff-cabinet" element={<SessionScope><Exec39StaffCabinet /></SessionScope>} />}
+
       <Route path="salon/:slug" element={<SessionScope><SalonLayout /></SessionScope>}>
+        {exec39UiEnabled && <Route path="staff-assignments" element={<Exec39OwnerAssignments />} />}
         <Route index element={<DashboardPage />} />
         <Route path="dashboard" element={<DashboardPage />} />
         <Route path="calendar" element={<CalendarPage />} />
